@@ -44,6 +44,31 @@ canvas#c { display:block; width:100%; height:100%; touch-action:none; }
 #btnJump { grid-column:3; grid-row:2; }
 #btnArms { grid-column:2; grid-row:1; }
 #btnAim { grid-column:3; grid-row:1; }
+#btnDance { grid-column:1; grid-row:1; background:rgba(255,255,255,.84); }
+#btnDance:disabled { opacity:.4; }
+
+#danceMenu { position:fixed; right:calc(14px + env(safe-area-inset-right));
+  bottom:calc(22px + 2 * 64px + 10px + 10px + env(safe-area-inset-bottom));
+  display:flex; flex-direction:column; gap:6px; z-index:8; width:124px;
+  opacity:0; transform:translateY(8px) scale(.96); pointer-events:none; transition:opacity .18s, transform .18s; }
+#danceMenu.open { opacity:1; transform:none; pointer-events:auto; }
+#danceMenu button { border:0; border-radius:999px; padding:9px 12px; background:rgba(255,255,255,.9); color:var(--ink);
+  font-weight:700; font-size:13px; box-shadow:0 3px 10px rgba(0,0,0,.18); cursor:pointer; text-align:left; touch-action:none;
+  display:flex; align-items:center; gap:8px; }
+#danceMenu button small { display:inline-flex; width:18px; height:18px; border-radius:50%; background:rgba(42,29,26,.1);
+  align-items:center; justify-content:center; font-size:10px; }
+#danceMenu button.on { background:var(--red); color:#fff; }
+#danceMenu button.on small { background:rgba(255,255,255,.3); }
+#danceMenu button.stop { justify-content:center; background:rgba(42,29,26,.78); color:#fff; }
+@media (pointer:coarse) { #danceMenu button small { display:none; } #danceMenu button { justify-content:center; } }
+@media (max-width:520px) {
+  #danceMenu { right:calc(12px + env(safe-area-inset-right)); bottom:calc(22px + 2 * 58px + 8px + 10px + env(safe-area-inset-bottom)); width:112px; }
+  #danceMenu button { padding:8px 10px; font-size:12px; }
+}
+@media (orientation:landscape) and (max-height:480px) {
+  #danceMenu { flex-direction:row; width:auto; right:calc(14px + env(safe-area-inset-right));
+    bottom:calc(14px + 2 * 54px + 8px + 8px + env(safe-area-inset-bottom)); }
+}
 
 #keys { position:fixed; left:50%; transform:translateX(-50%); bottom:6px; font-size:11px; color:rgba(42,29,26,.6);
   pointer-events:none; white-space:nowrap; z-index:4; }

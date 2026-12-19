@@ -193,9 +193,10 @@ const loader = new GLTFLoader();
 const loadGLB = (url) => new Promise((res, rej) => loader.load(url, res, undefined, rej));
 
 async function loadModels() {
-  const [cheers, base] = await Promise.all([
+  const [cheers, base, dancesGltf] = await Promise.all([
     loadGLB('./models/docao-cheers.glb'),
     loadGLB('./models/docao-base.glb').catch(() => null),
+    loadGLB('./models/docao-dances.glb').catch((e) => { console.warn('danças indisponíveis', e); return null; }),
   ]);
   const rc = prepareModel(cheers);
   models.cheers = { root: rc, rig: new Rig(rc) };
@@ -207,6 +208,7 @@ async function loadModels() {
     player.add(rb);
   }
   activeRig = models.cheers.rig;
+  setupDances(dancesGltf);
 }
 
 function setSkin(name) {
@@ -230,10 +232,12 @@ window.addEventListener('keydown', (e) => {
   if (e.repeat) { return; }
   const k = e.key.toLowerCase();
   keys.add(k);
-  if (k === ' ') { input.jumpQueued = true; e.preventDefault(); }
-  if (k === 'c') input.crouchToggle = !input.crouchToggle;
-  if (k === 'e') { input.arms = !input.arms; if (input.arms) input.aim = false; }
-  if (k === 'f') { input.aim = !input.aim; if (input.aim) input.arms = false; }
+  if (k === ' ') { input.jumpQueued = true; stopDance(); e.preventDefault(); }
+  if (k === 'c') { input.crouchToggle = !input.crouchToggle; stopDance(); }
+  if (k === 'e') { input.arms = !input.arms; if (input.arms) input.aim = false; stopDance(); }
+  if (k === 'f') { input.aim = !input.aim; if (input.aim) input.arms = false; stopDance(); }
+  if (['1', '2', '3', '4'].includes(k)) { const d = DANCES[+k - 1]; if (d) toggleDance(d.clip); }
+  if (k === '0') stopDance();
   if (k === 'r') recenterCamera(true);
 });
 window.addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
@@ -296,14 +300,15 @@ function bindHold(id, onDown, onUp) {
 }
 let runHeld = false;
 bindHold('btnRun', () => { input.runToggle = !input.runToggle; });
-bindHold('btnJump', () => { input.jumpQueued = true; });
-bindHold('btnCrouch', () => { input.crouchToggle = !input.crouchToggle; });
-bindHold('btnArms', () => { input.arms = !input.arms; if (input.arms) input.aim = false; });
-bindHold('btnAim', () => { input.aim = !input.aim; if (input.aim) input.arms = false; });
+bindHold('btnJump', () => { input.jumpQueued = true; stopDance(); });
+bindHold('btnCrouch', () => { input.crouchToggle = !input.crouchToggle; stopDance(); });
+bindHold('btnArms', () => { input.arms = !input.arms; if (input.arms) input.aim = false; stopDance(); });
+bindHold('btnAim', () => { input.aim = !input.aim; if (input.aim) input.arms = false; stopDance(); });
 document.getElementById('btnCam').addEventListener('click', () => recenterCamera(true));
 document.getElementById('btnReset').addEventListener('click', () => {
   player.position.set(0, 0, 0); player.rotation.y = 0; vel.set(0, 0, 0); vy = 0;
   input.arms = input.aim = input.crouchToggle = input.runToggle = false;
+  stopDance(true);
   recenterCamera(true);
 });
 document.querySelectorAll('#skinToggle button').forEach((b) => b.addEventListener('click', () => setSkin(b.dataset.skin)));
@@ -407,6 +412,7 @@ function collide(pos) {
 
 function updateCharacter(dt) {
   const mv = readMove();
+  if (dance.clip && mv.len > 0.05) stopDance();
   const running = (input.runToggle || keys.has('shift')) && !input.crouchToggle;
   const crouch = input.crouchToggle;
   let speed = crouch ? CROUCH_SPEED : (running ? RUN_SPEED : WALK_SPEED);
@@ -509,6 +515,7 @@ function updateCharacter(dt) {
 
 // ---------------------------------------------------------------- poses procedurais
 function poseRig(rig, dt) {
+  if (dance.poseOn && !dance.snapshot) { poseDanceExtras(rig, dt); return; }
   rig.clear();
   const m = moveAmt * (1 - airAmt);          // locomoção no chão (tronco/braços/orelhas)
   const g = gaitW * (1 - airAmt);            // peso da passada nas pernas (0 = neutro, pés no chão)
@@ -704,6 +711,182 @@ function poseRig(rig, dt) {
   rig.apply(alpha);
 }
 
+
+// ---------------------------------------------------------------- danças (clipes do Mixamo retargetados no rig do Docão)
+const DANCES = [
+  { clip: 'samba_pocoto', label: 'Samba' },
+  { clip: 'macarena', label: 'Macarena' },
+  { clip: 'hiphop_runningman', label: 'Hip Hop' },
+  { clip: 'silly_twist', label: 'Twist' },
+];
+const dance = {
+  ready: false, clip: null, poseOn: false, time: 0, menuOpen: false, snapshot: false,
+  mixers: {},          // por modelo: { mixer, actions: {clip: action} }
+  from: {},            // pose capturada no início (crossfade de entrada), por modelo
+  fadeIn: 1, fadeInDur: 0.25,
+  fadeOut: 0, fadeOutDur: 0.3, fadingOut: false,
+};
+const _dq = new THREE.Quaternion(), _dp = new THREE.Vector3();
+
+function setupDances(gltf) {
+  if (!gltf || !gltf.animations.length) { const b = document.getElementById('btnDance'); if (b) b.disabled = true; return; }
+  for (const k in models) {
+    const root = models[k].root;
+    const mixer = new THREE.AnimationMixer(root);
+    const actions = {};
+    for (const clip of gltf.animations) {
+      const ok = clip.tracks.every((t) => root.getObjectByName(THREE.PropertyBinding.parseTrackName(t.name).nodeName));
+      if (!ok) { console.warn('clipe com ossos faltando', clip.name, k); continue; }
+      const a = mixer.clipAction(clip);
+      a.setLoop(THREE.LoopRepeat, Infinity);
+      actions[clip.name] = a;
+    }
+    dance.mixers[k] = { mixer, actions };
+    dance.from[k] = {};
+  }
+  dance.ready = true;
+  buildDanceMenu();
+}
+
+function capturePose(k) {
+  const rig = models[k].rig, out = dance.from[k];
+  for (const n in rig.bones) {
+    const b = rig.bones[n];
+    if (!out[n]) out[n] = { q: new THREE.Quaternion(), p: new THREE.Vector3() };
+    out[n].q.copy(b.bone.quaternion); out[n].p.copy(b.bone.position);
+  }
+}
+
+function startDance(clip) {
+  if (!dance.ready || !DANCES.some((d) => d.clip === clip)) return;
+  const wasDancing = dance.poseOn && !dance.fadingOut;
+  for (const k in models) capturePose(k);
+  for (const k in dance.mixers) {
+    const { actions } = dance.mixers[k];
+    for (const n in actions) if (n !== clip) actions[n].stop();
+    const a = actions[clip];
+    if (!a) continue;
+    a.reset(); a.setEffectiveWeight(1); a.play();
+  }
+  dance.clip = clip; dance.poseOn = true; dance.fadingOut = false; dance.fadeOut = 0;
+  dance.time = 0;
+  dance.fadeIn = wasDancing ? 0.5 : 0;
+  updateDanceButtons();
+}
+
+function stopDance(immediate) {
+  if (!dance.clip && !dance.fadingOut) return;
+  dance.clip = null;
+  if (immediate) { finishDance(); }
+  else if (dance.poseOn) { dance.fadingOut = true; dance.fadeOut = 0; }
+  updateDanceButtons();
+}
+function finishDance() {
+  for (const k in dance.mixers) dance.mixers[k].mixer.stopAllAction();
+  dance.poseOn = false; dance.fadingOut = false; dance.clip = null;
+  // devolve o quadril ao lugar (a dança mexe X/Z do Hips) e zera o ciclo de passos: dois pés no chão
+  for (const k in models) {
+    const h = models[k].rig.hips;
+    h.bone.position.x = h.restP.x; h.bone.position.z = h.restP.z;
+  }
+  phase = nextNeutralPhase(phase); finishingStep = false; stepPlanted = true; gaitW = 0;
+  updateDanceButtons();
+}
+function toggleDance(clip) { if (dance.clip === clip) stopDance(); else startDance(clip); }
+
+function updateDance(dt) {
+  if (!dance.poseOn) return;
+  dance.time += dt;
+  for (const k in dance.mixers) dance.mixers[k].mixer.update(dt);
+  // crossfade de entrada: mistura a pose capturada com a pose da dança
+  if (dance.fadeIn < 1) {
+    dance.fadeIn = Math.min(1, dance.fadeIn + dt / dance.fadeInDur);
+    const u = dance.fadeIn, e = u * u * (3 - 2 * u);
+    for (const k in models) {
+      const rig = models[k].rig, from = dance.from[k];
+      for (const n in rig.bones) {
+        const b = rig.bones[n].bone;
+        if (!from[n]) continue;
+        _dq.copy(b.quaternion); b.quaternion.copy(from[n].q).slerp(_dq, e);
+        _dp.copy(b.position); b.position.copy(from[n].p).lerp(_dp, e);
+      }
+    }
+  }
+  if (dance.fadingOut) {
+    dance.fadeOut += dt;
+    if (dance.fadeOut >= dance.fadeOutDur) finishDance();
+  }
+}
+
+// durante a dança: o mixer manda nos ossos Mixamo; por cima, só um balanço extra nas orelhas e no rabinho
+const _wq = new THREE.Quaternion(), _lq = new THREE.Quaternion();
+function addWorldRot(rig, name, axis, deg) {
+  const b = rig.bones[name];
+  if (!b || Math.abs(deg) < 1e-4) return;
+  _wq.setFromAxisAngle(AXIS[axis], deg * DEG);
+  _lq.copy(b.invWQ).multiply(_wq).multiply(b.restWQ);
+  b.bone.quaternion.multiply(_lq);
+}
+function poseDanceExtras(rig, dt) {
+  const t = dance.time;
+  let w = 1;
+  if (dance.fadeIn < 1) w *= dance.fadeIn;
+  if (dance.fadingOut) {
+    // saída: volta suavemente da pose da dança para a pose procedural atual
+    const u = Math.min(1, dance.fadeOut / dance.fadeOutDur), e = u * u * (3 - 2 * u);
+    w *= 1 - e;
+    const saved = [];
+    for (const n in rig.bones) { const b = rig.bones[n].bone; saved.push([b, b.quaternion.clone(), b.position.clone()]); }
+    dance.snapshot = true;
+    rig.clear();
+    poseRig(rig, 1e3); // alpha ~1 => aplica a pose procedural direto
+    dance.snapshot = false;
+    for (const [b, q, p] of saved) {
+      _dq.copy(b.quaternion); b.quaternion.copy(q).slerp(_dq, e);
+      _dp.copy(b.position); b.position.copy(p).lerp(_dp, e);
+    }
+  }
+  const sway = Math.sin(t * 6.0) * 6 * w;
+  addWorldRot(rig, 'Ear_L', 'z', sway);
+  addWorldRot(rig, 'Ear_R', 'z', -sway);
+  addWorldRot(rig, 'Tail_01', 'y', Math.sin(t * 7.0) * 12 * w);
+  addWorldRot(rig, 'Tail_02', 'y', Math.sin(t * 7.0 - 0.7) * 14 * w);
+}
+
+// ---------------------------------------------------------------- menu de danças (UI)
+function updateDanceButtons() {
+  document.querySelectorAll('#danceMenu button[data-dance]').forEach((b) => b.classList.toggle('on', b.dataset.dance === dance.clip));
+}
+function setDanceMenu(open) {
+  dance.menuOpen = open;
+  const m = document.getElementById('danceMenu');
+  if (m) { m.classList.toggle('open', open); m.setAttribute('aria-hidden', open ? 'false' : 'true'); }
+  const b = document.getElementById('btnDance');
+  if (b) b.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+function buildDanceMenu() {
+  const btn = document.getElementById('btnDance');
+  const menu = document.getElementById('danceMenu');
+  if (!btn || !menu) return;
+  menu.innerHTML = '';
+  DANCES.forEach((d, i) => {
+    const b = document.createElement('button');
+    b.dataset.dance = d.clip;
+    b.innerHTML = '<small>' + (i + 1) + '</small>' + d.label;
+    b.addEventListener('pointerdown', (e) => { e.preventDefault(); e.stopPropagation(); toggleDance(d.clip); });
+    menu.appendChild(b);
+  });
+  const stop = document.createElement('button');
+  stop.className = 'stop'; stop.textContent = 'Parar';
+  stop.addEventListener('pointerdown', (e) => { e.preventDefault(); e.stopPropagation(); stopDance(); setDanceMenu(false); });
+  menu.appendChild(stop);
+  btn.addEventListener('pointerdown', (e) => {
+    e.preventDefault(); e.stopPropagation();
+    if (dance.menuOpen && dance.clip) { stopDance(); setDanceMenu(false); return; }
+    setDanceMenu(!dance.menuOpen);
+  });
+}
+
 // ---------------------------------------------------------------- câmera 3ª pessoa
 const camTarget = new THREE.Vector3();
 const camPos = new THREE.Vector3();
@@ -763,6 +946,9 @@ function updateHUD(st) {
   if (input.arms) label += ' · Braços ↑';
   if (input.aim) label += ' · Mira';
   if (landTimer > 0.1 && grounded && st.horizSpeed < 0.2) label = 'Aterrissando';
+  if (dance.clip) label = 'Dançando · ' + (DANCES.find((d) => d.clip === dance.clip) || {}).label;
+  const bd = document.getElementById('btnDance');
+  if (bd) bd.classList.toggle('on', !!dance.clip || dance.menuOpen);
   if (stateLabel.textContent !== label) stateLabel.textContent = label;
   document.getElementById('btnRun').classList.toggle('on', input.runToggle || keys.has('shift'));
   document.getElementById('btnCrouch').classList.toggle('on', input.crouchToggle);
@@ -789,6 +975,7 @@ function animate() {
   const dt = Math.min(clock.getDelta(), 0.05);
   if (activeRig) {
     const st = updateCharacter(dt);
+    updateDance(dt);
     // aplica a mesma pose nos dois modelos (troca de skin instantânea)
     for (const k in models) poseRig(models[k].rig, dt);
     updateCamera(dt, st.horizSpeed);
@@ -805,7 +992,32 @@ window.__docao = {
       pos: player.position.toArray(), yaw: player.rotation.y, grounded, vy,
       moveAmt, runAmt, crouchAmt, airAmt, armsAmt, aimAmt, phase, gaitW, finishingStep, skin: activeName, frames,
       cam: { yaw: cam.yaw, pitch: cam.pitch, dist: cam.dist },
+      dance: dance.clip, dancePose: dance.poseOn, danceTime: dance.time, danceAvailable: dance.ready,
     };
+  },
+  dance: (clip) => startDance(clip),
+  stopDance: () => stopDance(),
+  seekDance(t) {  // usado pelos testes: posiciona a dança atual no tempo t (s)
+    if (!dance.poseOn) return null;
+    for (const k in dance.mixers) { dance.mixers[k].mixer.setTime(t); }
+    dance.fadeIn = 1; dance.time = t;
+    for (const k in models) poseRig(models[k].rig, 0.016);
+    player.updateMatrixWorld(true);
+    return dance.time;
+  },
+  footMinY() {  // menor Y (mundo) dos vértices das malhas do modelo ativo (sola do pé)
+    const root = models[activeName].root;
+    player.updateMatrixWorld(true);
+    let min = Infinity; const v = new THREE.Vector3();
+    root.traverse((o) => {
+      if (!o.isSkinnedMesh) return;
+      const pos = o.geometry.attributes.position;
+      for (let i = 0; i < pos.count; i += 1) {
+        v.fromBufferAttribute(pos, i); o.applyBoneTransform(i, v); o.localToWorld(v);
+        if (v.y < min) min = v.y;
+      }
+    });
+    return +min.toFixed(4);
   },
   input,
   bones() {

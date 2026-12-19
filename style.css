@@ -44,7 +44,7 @@ canvas#c { display:block; width:100%; height:100%; touch-action:none; }
 #btnJump { grid-column:3; grid-row:2; }
 #btnArms { grid-column:2; grid-row:1; }
 #btnAim { grid-column:3; grid-row:1; }
-#btnDance { grid-column:1; grid-row:1; background:rgba(255,255,255,.84); }
+#btnDance { grid-column:1; grid-row:1; }
 #btnDance:disabled { opacity:.4; }
 
 #danceMenu { position:fixed; right:calc(14px + env(safe-area-inset-right));

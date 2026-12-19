@@ -18,7 +18,7 @@ renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
-renderer.toneMapping = THREE.NoToneMapping;
+renderer.toneMapping = THREE.NoToneMapping; renderer.toneMappingExposure = 1.0;
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0xbfe3f7);
@@ -27,8 +27,8 @@ scene.fog = new THREE.Fog(0xbfe3f7, 28, 70);
 const camera = new THREE.PerspectiveCamera(55, 1, 0.1, 200);
 
 // ---------------------------------------------------------------- luzes
-scene.add(new THREE.HemisphereLight(0xffffff, 0x9ccf8a, 1.15));
-const sun = new THREE.DirectionalLight(0xfff1d6, 2.4);
+scene.add(new THREE.HemisphereLight(0xfff3e0, 0xd8b98a, 0.8));
+const sun = new THREE.DirectionalLight(0xffe6c2, 2.3);
 sun.position.set(5, 10, 4);
 sun.castShadow = true;
 sun.shadow.mapSize.set(2048, 2048);
@@ -41,7 +41,7 @@ sun.shadow.normalBias = 0.02;
 sun.shadow.radius = 4;
 scene.add(sun);
 scene.add(sun.target);
-const fill = new THREE.DirectionalLight(0xdcecff, 0.45);
+const fill = new THREE.DirectionalLight(0xffe8d2, 0.3);
 fill.position.set(-6, 4, -5);
 scene.add(fill);
 
@@ -360,6 +360,15 @@ function recenterCamera(snap) {
 const vel = new THREE.Vector3();
 let vy = 0, grounded = true, airTime = 0, landTimer = 0;
 let phase = 0, time = 0;
+// ciclo de passo: gaitW = peso da locomoção nas pernas/braços (0 = pose neutra, dois pés no chão)
+let gaitW = 0, finishingStep = false, stepPlanted = true, finishFrom = 0, finishTarget = 0, finishT = 0, wasLocomoting = false;
+const FINISH_DUR = 0.2;  // tempo máx. para completar a passada até o ponto neutro
+const HALF = Math.PI;
+function nextNeutralPhase(p) {
+  // pontos neutros: cos(phase) = 0  ->  phase = PI/2 + k*PI (pernas juntas, joelhos retos)
+  const k = Math.ceil((p - HALF / 2) / HALF - 1e-6);
+  return HALF / 2 + k * HALF;
+}
 let moveAmt = 0, runAmt = 0, crouchAmt = 0, airAmt = 0, armsAmt = 0, aimAmt = 0, landAmt = 0;
 let hipsDropSmooth = 0;
 const WALK_SPEED = 2.1, RUN_SPEED = 4.8, CROUCH_SPEED = 1.15;
@@ -412,7 +421,7 @@ function updateCharacter(dt) {
   const wishSpeed = wish.length() * speed;
   const targetVel = wish.clone().multiplyScalar(speed);
 
-  const accel = grounded ? 14 : 5;
+  const accel = grounded ? (mv.len > 0.05 ? 14 : 22) : 5;
   vel.x = damp(vel.x, targetVel.x, accel, dt);
   vel.z = damp(vel.z, targetVel.z, accel, dt);
   player.position.x += vel.x * dt;
@@ -450,8 +459,39 @@ function updateCharacter(dt) {
   landTimer = Math.max(0, landTimer - dt);
 
   // fase do ciclo de passos acompanha a velocidade
-  const stride = running ? 1.55 : (crouch ? 0.75 : 1.05);
-  if (grounded && horizSpeed > 0.05) phase += (horizSpeed / stride) * Math.PI * dt * 1.0;
+  const stride = running ? 1.7 : (crouch ? 0.8 : 1.15);
+  const inputMoving = mv.len > 0.05;
+  const locomoting = grounded && inputMoving;
+  if (locomoting) {
+    // cadência acompanha a velocidade real, com mínimo para o 1º passo sair logo
+    const cadenceSpeed = Math.max(horizSpeed, 0.45 * speed);
+    phase += (cadenceSpeed / stride) * Math.PI * dt;
+    finishingStep = false;
+    stepPlanted = false;
+  } else if (grounded) {
+    // soltou o controle: COMPLETA a passada até o próximo ponto neutro (pernas juntas, dois pés no chão)
+    if (!stepPlanted && !finishingStep) {
+      const target = nextNeutralPhase(phase);
+      if (target - phase > 0.02 && gaitW > 0.02) {
+        finishingStep = true; finishFrom = phase; finishTarget = target; finishT = 0;
+      } else {
+        phase = target; stepPlanted = true;
+      }
+    }
+    if (finishingStep) {
+      finishT += dt;
+      const u = Math.min(1, finishT / FINISH_DUR);
+      const e = u * u * (3 - 2 * u); // smoothstep
+      phase = finishFrom + (finishTarget - finishFrom) * e;
+      if (u >= 1) { phase = finishTarget; finishingStep = false; stepPlanted = true; }
+    }
+  } else {
+    finishingStep = false; stepPlanted = false; // no ar: a pose de pulo assume as pernas
+  }
+  // peso da passada: sobe ao andar; depois de completar a passada de parada volta rápido à pose neutra
+  const gaitTarget = (!grounded) ? gaitW : ((locomoting || finishingStep) ? 1 : 0);
+  gaitW = damp(gaitW, gaitTarget, gaitTarget > gaitW ? 14 : 26, dt);
+  if (gaitTarget === 0 && gaitW < 0.004) gaitW = 0;
   time += dt;
 
   // parâmetros suavizados de blend
@@ -470,22 +510,23 @@ function updateCharacter(dt) {
 // ---------------------------------------------------------------- poses procedurais
 function poseRig(rig, dt) {
   rig.clear();
-  const m = moveAmt * (1 - airAmt);          // locomoção no chão
+  const m = moveAmt * (1 - airAmt);          // locomoção no chão (tronco/braços/orelhas)
+  const g = gaitW * (1 - airAmt);            // peso da passada nas pernas (0 = neutro, pés no chão)
   const r = runAmt;
   const c = crouchAmt;
   const a = airAmt;
   const s = Math.sin(phase), co = Math.cos(phase);
 
   // ---------- pernas: ciclo de caminhada / corrida ----------
-  const ampThigh = THREE.MathUtils.lerp(27, 42, r) * (1 - 0.45 * c);
-  const ampKnee = THREE.MathUtils.lerp(48, 78, r) * (1 - 0.2 * c);
+  const ampThigh = THREE.MathUtils.lerp(30, 44, r) * (1 - 0.45 * c) * g;
+  const ampKnee = THREE.MathUtils.lerp(52, 80, r) * (1 - 0.2 * c) * g;
   // coxa esquerda: -X = frente. Na fase 0 a perna esquerda está à frente.
   const thighL = -ampThigh * co;
   const thighR = ampThigh * co;
   // joelho dobra (+X) principalmente quando a perna balança para frente (fase ~0.75)
   const swingL = Math.max(0, Math.sin(phase - Math.PI * 0.42));
   const swingR = Math.max(0, Math.sin(phase + Math.PI * 0.58));
-  const kneeBase = 6 + 10 * r;
+  const kneeBase = (5 + 10 * r) * g;
   let kneeL = kneeBase + ampKnee * Math.pow(swingL, 1.3);
   let kneeR = kneeBase + ampKnee * Math.pow(swingR, 1.3);
   let upL = thighL, upR = thighR;
@@ -493,11 +534,11 @@ function poseRig(rig, dt) {
   // ---------- braços ----------
   const ampArm = THREE.MathUtils.lerp(24, 40, r);
   // braço esquerdo em contrafase com a perna esquerda: quando perna esquerda à frente (cos>0), braço esquerdo atrás (+X)
-  let armL_x = ampArm * co * (1 - 0.5 * c) ;
-  let armR_x = -ampArm * co * (1 - 0.5 * c);
+  let armL_x = ampArm * co * (1 - 0.5 * c) * g;
+  let armR_x = -ampArm * co * (1 - 0.5 * c) * g;
   let armL_z = 7 + 3 * r, armR_z = -(7 + 3 * r);  // leve abertura lateral
-  let foreL_x = -(12 + 58 * r) * (0.55 + 0.45 * Math.max(0, co));
-  let foreR_x = -(12 + 58 * r) * (0.55 + 0.45 * Math.max(0, -co));
+  let foreL_x = -(12 + 58 * r) * (0.55 + 0.45 * Math.max(0, co)) * Math.max(g, 0) ;
+  let foreR_x = -(12 + 58 * r) * (0.55 + 0.45 * Math.max(0, -co)) * Math.max(g, 0);
   let foreL_z = 0, foreR_z = 0;
   let shL_z = 0, shR_z = 0;
 
@@ -512,7 +553,7 @@ function poseRig(rig, dt) {
   let hipsBob = 0;
 
   // bounce do quadril (dois por ciclo)
-  hipsBob = -(0.025 + 0.03 * r) * m * (0.5 + 0.5 * Math.cos(phase * 2));
+  hipsBob = -(0.03 + 0.035 * r) * g * (0.5 + 0.5 * Math.cos(phase * 2));
   // respiração leve
   hipsBob += breathe * 0.004 * (1 - m);
 
@@ -606,7 +647,7 @@ function poseRig(rig, dt) {
   rig.rot('Spine1', 'x', spine1X + (c * 4));
   rig.rot('Spine2', 'x', c * 6 + r * 2 * m);
   // giro leve do tronco acompanhando os passos
-  const twist = 5 * m * co * (1 - aimAmt) ;
+  const twist = 6 * g * co * (1 - aimAmt);
   rig.rot('Spine1', 'y', twist);
   rig.rot('Spine2', 'y', twist * 0.6);
   rig.rot('Neck', 'x', neckX - twist * 0.0);
@@ -635,7 +676,7 @@ function poseRig(rig, dt) {
   // ---------- orelhas e rabinho ----------
   const flop = (0.5 + moveAmt * 0.9 + runAmt * 0.8);
   const earIdle = Math.sin(time * 2.3) * 4;
-  const earStep = Math.sin(phase * 2 + 0.6) * 7 * m;
+  const earStep = Math.sin(phase * 2 + 0.6) * 7 * g;
   let earL = earIdle + earStep + 10 * m * (0.4 + r);
   let earR = -(earIdle + earStep + 10 * m * (0.4 + r)) * 1.0;
   // no ar as orelhas sobem
@@ -656,8 +697,8 @@ function poseRig(rig, dt) {
   hipsDropSmooth = damp(hipsDropSmooth, hipsDrop + hipsBob, 18, dt);
   rig.setHipsDrop(hipsDropSmooth);
   // balanço lateral sutil do quadril
-  rig.rot('Hips', 'y', -3 * m * co);
-  rig.rot('Hips', 'z', 2.5 * m * s);
+  rig.rot('Hips', 'y', -4 * g * co);
+  rig.rot('Hips', 'z', 3.5 * g * s);   // transferência de peso para a perna de apoio
 
   const alpha = 1 - Math.exp(-16 * dt);
   rig.apply(alpha);
@@ -762,7 +803,7 @@ window.__docao = {
   get state() {
     return {
       pos: player.position.toArray(), yaw: player.rotation.y, grounded, vy,
-      moveAmt, runAmt, crouchAmt, airAmt, armsAmt, aimAmt, phase, skin: activeName, frames,
+      moveAmt, runAmt, crouchAmt, airAmt, armsAmt, aimAmt, phase, gaitW, finishingStep, skin: activeName, frames,
       cam: { yaw: cam.yaw, pitch: cam.pitch, dist: cam.dist },
     };
   },

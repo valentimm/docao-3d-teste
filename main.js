@@ -196,7 +196,7 @@ async function loadModels() {
   const [cheers, base, dancesGltf] = await Promise.all([
     loadGLB('./models/docao-cheers.glb'),
     loadGLB('./models/docao-base.glb').catch(() => null),
-    loadGLB('./models/docao-dances.glb').catch((e) => { console.warn('danças indisponíveis', e); return null; }),
+    loadGLB('./models/docao-anims.glb').catch((e) => { console.warn('animações indisponíveis', e); return null; }),
   ]);
   const rc = prepareModel(cheers);
   models.cheers = { root: rc, rig: new Rig(rc) };
@@ -515,7 +515,7 @@ function updateCharacter(dt) {
 
 // ---------------------------------------------------------------- poses procedurais
 function poseRig(rig, dt) {
-  if (dance.poseOn && !dance.snapshot) { poseDanceExtras(rig, dt); return; }
+  if ((dance.poseOn || dance.locoReady) && !dance.snapshot) { poseDanceExtras(rig, dt); return; }
   rig.clear();
   const m = moveAmt * (1 - airAmt);          // locomoção no chão (tronco/braços/orelhas)
   const g = gaitW * (1 - airAmt);            // peso da passada nas pernas (0 = neutro, pés no chão)
@@ -712,19 +712,18 @@ function poseRig(rig, dt) {
 }
 
 
-// ---------------------------------------------------------------- danças (clipes do Mixamo retargetados no rig do Docão)
+// ---------------------------------------------------------------- animações Mixamo (locomoção + danças no rig do Docão)
 const DANCES = [
   { clip: 'samba_pocoto', label: 'Samba' },
   { clip: 'macarena', label: 'Macarena' },
   { clip: 'hiphop_runningman', label: 'Hip Hop' },
   { clip: 'silly_twist', label: 'Twist' },
 ];
+const LOCO_CLIPS = ['idle', 'walk', 'run'];
 const dance = {
-  ready: false, clip: null, poseOn: false, time: 0, menuOpen: false, snapshot: false,
+  ready: false, locoReady: false, clip: null, poseOn: false, time: 0, menuOpen: false, snapshot: false,
+  locoClip: 'idle', activeClip: null, manualBlend: 0,
   mixers: {},          // por modelo: { mixer, actions: {clip: action} }
-  from: {},            // pose capturada no início (crossfade de entrada), por modelo
-  fadeIn: 1, fadeInDur: 0.25,
-  fadeOut: 0, fadeOutDur: 0.3, fadingOut: false,
 };
 const _dq = new THREE.Quaternion(), _dp = new THREE.Vector3();
 
@@ -742,83 +741,100 @@ function setupDances(gltf) {
       actions[clip.name] = a;
     }
     dance.mixers[k] = { mixer, actions };
-    dance.from[k] = {};
   }
-  dance.ready = true;
+  const sample = dance.mixers[activeName]?.actions || {};
+  dance.ready = DANCES.some((d) => !!sample[d.clip]);
+  dance.locoReady = LOCO_CLIPS.every((n) => !!sample[n]);
+  if (dance.locoReady) {
+    switchMixerClip('idle', 0);
+  }
   buildDanceMenu();
 }
 
-function capturePose(k) {
-  const rig = models[k].rig, out = dance.from[k];
-  for (const n in rig.bones) {
-    const b = rig.bones[n];
-    if (!out[n]) out[n] = { q: new THREE.Quaternion(), p: new THREE.Vector3() };
-    out[n].q.copy(b.bone.quaternion); out[n].p.copy(b.bone.position);
+function switchMixerClip(nextName, fadeDur = 0.18) {
+  if (dance.activeClip === nextName) return;
+  const prevName = dance.activeClip;
+  for (const k in dance.mixers) {
+    const { actions } = dance.mixers[k];
+    const nextA = actions[nextName];
+    if (!nextA) continue;
+    const prevA = prevName ? actions[prevName] : null;
+    nextA.enabled = true;
+    nextA.reset();
+    nextA.setEffectiveWeight(1);
+    nextA.play();
+    if (prevA && prevA !== nextA && fadeDur > 0) {
+      prevA.crossFadeTo(nextA, fadeDur, false);
+    } else {
+      for (const n in actions) if (n !== nextName) actions[n].stop();
+    }
   }
+  dance.activeClip = nextName;
 }
 
 function startDance(clip) {
   if (!dance.ready || !DANCES.some((d) => d.clip === clip)) return;
-  const wasDancing = dance.poseOn && !dance.fadingOut;
-  for (const k in models) capturePose(k);
-  for (const k in dance.mixers) {
-    const { actions } = dance.mixers[k];
-    for (const n in actions) if (n !== clip) actions[n].stop();
-    const a = actions[clip];
-    if (!a) continue;
-    a.reset(); a.setEffectiveWeight(1); a.play();
-  }
-  dance.clip = clip; dance.poseOn = true; dance.fadingOut = false; dance.fadeOut = 0;
+  dance.clip = clip;
+  dance.poseOn = true;
   dance.time = 0;
-  dance.fadeIn = wasDancing ? 0.5 : 0;
+  switchMixerClip(clip, 0.22);
   updateDanceButtons();
 }
 
 function stopDance(immediate) {
-  if (!dance.clip && !dance.fadingOut) return;
+  if (!dance.clip) return;
   dance.clip = null;
-  if (immediate) { finishDance(); }
-  else if (dance.poseOn) { dance.fadingOut = true; dance.fadeOut = 0; }
-  updateDanceButtons();
-}
-function finishDance() {
-  for (const k in dance.mixers) dance.mixers[k].mixer.stopAllAction();
-  dance.poseOn = false; dance.fadingOut = false; dance.clip = null;
-  // devolve o quadril ao lugar (a dança mexe X/Z do Hips) e zera o ciclo de passos: dois pés no chão
-  for (const k in models) {
-    const h = models[k].rig.hips;
-    h.bone.position.x = h.restP.x; h.bone.position.z = h.restP.z;
+  dance.poseOn = false;
+  if (dance.locoReady) {
+    switchMixerClip(dance.locoClip || 'idle', immediate ? 0 : 0.20);
+  } else {
+    for (const k in dance.mixers) dance.mixers[k].mixer.stopAllAction();
+    dance.activeClip = null;
   }
-  phase = nextNeutralPhase(phase); finishingStep = false; stepPlanted = true; gaitW = 0;
   updateDanceButtons();
 }
 function toggleDance(clip) { if (dance.clip === clip) stopDance(); else startDance(clip); }
 
-function updateDance(dt) {
-  if (!dance.poseOn) return;
+function updateDance(dt, st) {
+  if (!dance.ready && !dance.locoReady) return;
   dance.time += dt;
-  for (const k in dance.mixers) dance.mixers[k].mixer.update(dt);
-  // crossfade de entrada: mistura a pose capturada com a pose da dança
-  if (dance.fadeIn < 1) {
-    dance.fadeIn = Math.min(1, dance.fadeIn + dt / dance.fadeInDur);
-    const u = dance.fadeIn, e = u * u * (3 - 2 * u);
-    for (const k in models) {
-      const rig = models[k].rig, from = dance.from[k];
-      for (const n in rig.bones) {
-        const b = rig.bones[n].bone;
-        if (!from[n]) continue;
-        _dq.copy(b.quaternion); b.quaternion.copy(from[n].q).slerp(_dq, e);
-        _dp.copy(b.position); b.position.copy(from[n].p).lerp(_dp, e);
+
+  // Escolhe o clipe de locomoção quando não está dançando
+  if (!dance.clip && dance.locoReady && st) {
+    let targetLoco = 'idle';
+    let ts = 1.0;
+    if (st.horizSpeed > 0.15) {
+      if (runAmt > 0.45) {
+        targetLoco = 'run';
+        ts = THREE.MathUtils.clamp(st.horizSpeed / 5.8, 0.75, 1.55);
+      } else {
+        targetLoco = 'walk';
+        ts = THREE.MathUtils.clamp(st.horizSpeed / 2.4, 0.55, 1.65);
       }
     }
+    dance.locoClip = targetLoco;
+    switchMixerClip(targetLoco, 0.18);
+    for (const k in dance.mixers) {
+      const a = dance.mixers[k].actions[targetLoco];
+      if (a) a.timeScale = ts;
+    }
+  } else if (dance.clip) {
+    for (const k in dance.mixers) {
+      const a = dance.mixers[k].actions[dance.clip];
+      if (a) a.timeScale = 1.0;
+    }
   }
-  if (dance.fadingOut) {
-    dance.fadeOut += dt;
-    if (dance.fadeOut >= dance.fadeOutDur) finishDance();
-  }
+
+  for (const k in dance.mixers) dance.mixers[k].mixer.update(dt);
+
+  // Peso do blend para poses procedurais manuais (Pular, Agachar, Braços ↑, Mira)
+  const needsManual = !dance.clip && (!grounded || crouchAmt > 0.03 || armsAmt > 0.03 || aimAmt > 0.03 || landAmt > 0.08);
+  const manualTarget = needsManual ? 1 : 0;
+  dance.manualBlend = damp(dance.manualBlend, manualTarget, manualTarget > dance.manualBlend ? 16 : 12, dt);
+  if (dance.manualBlend < 0.004 && manualTarget === 0) dance.manualBlend = 0;
 }
 
-// durante a dança: o mixer manda nos ossos Mixamo; por cima, só um balanço extra nas orelhas e no rabinho
+// por cima do AnimationMixer: balanço sutil e simpático nas orelhas e no rabinho + blend suave para poses manuais
 const _wq = new THREE.Quaternion(), _lq = new THREE.Quaternion();
 function addWorldRot(rig, name, axis, deg) {
   const b = rig.bones[name];
@@ -829,28 +845,36 @@ function addWorldRot(rig, name, axis, deg) {
 }
 function poseDanceExtras(rig, dt) {
   const t = dance.time;
-  let w = 1;
-  if (dance.fadeIn < 1) w *= dance.fadeIn;
-  if (dance.fadingOut) {
-    // saída: volta suavemente da pose da dança para a pose procedural atual
-    const u = Math.min(1, dance.fadeOut / dance.fadeOutDur), e = u * u * (3 - 2 * u);
-    w *= 1 - e;
+  const moving = dance.clip ? 1.0 : moveAmt;
+  const running = dance.clip ? 0.4 : runAmt;
+
+  // Se estiver em pose manual de teste (Pular, Agachar, Braços ↑, Mira), mistura suavemente com a pose procedural
+  if (!dance.clip && dance.manualBlend > 0.004) {
+    const e = dance.manualBlend;
     const saved = [];
     for (const n in rig.bones) { const b = rig.bones[n].bone; saved.push([b, b.quaternion.clone(), b.position.clone()]); }
     dance.snapshot = true;
     rig.clear();
-    poseRig(rig, 1e3); // alpha ~1 => aplica a pose procedural direto
+    poseRig(rig, 1e3);
     dance.snapshot = false;
     for (const [b, q, p] of saved) {
       _dq.copy(b.quaternion); b.quaternion.copy(q).slerp(_dq, e);
       _dp.copy(b.position); b.position.copy(p).lerp(_dp, e);
     }
+    return;
   }
-  const sway = Math.sin(t * 6.0) * 6 * w;
-  addWorldRot(rig, 'Ear_L', 'z', sway);
-  addWorldRot(rig, 'Ear_R', 'z', -sway);
-  addWorldRot(rig, 'Tail_01', 'y', Math.sin(t * 7.0) * 12 * w);
-  addWorldRot(rig, 'Tail_02', 'y', Math.sin(t * 7.0 - 0.7) * 14 * w);
+
+  // Balanço sutil e simpático nas orelhas e rabinho por cima do Mixamo
+  const earFreq = dance.clip ? 6.0 : (2.4 + moving * 5.0 + running * 3.0);
+  const earAmp  = dance.clip ? 6.0 : (3.5 + moving * 5.5 + running * 4.5);
+  const earSway = Math.sin(t * earFreq) * earAmp;
+  addWorldRot(rig, 'Ear_L', 'z', earSway);
+  addWorldRot(rig, 'Ear_R', 'z', -earSway);
+
+  const tailFreq = dance.clip ? 7.0 : (4.8 + moving * 3.5);
+  const tailAmp  = dance.clip ? 12.0 : (9.0 + moving * 5.0);
+  addWorldRot(rig, 'Tail_01', 'y', Math.sin(t * tailFreq) * tailAmp);
+  addWorldRot(rig, 'Tail_02', 'y', Math.sin(t * tailFreq - 0.7) * (tailAmp * 1.15));
 }
 
 // ---------------------------------------------------------------- menu de danças (UI)
@@ -975,7 +999,7 @@ function animate() {
   const dt = Math.min(clock.getDelta(), 0.05);
   if (activeRig) {
     const st = updateCharacter(dt);
-    updateDance(dt);
+    updateDance(dt, st);
     // aplica a mesma pose nos dois modelos (troca de skin instantânea)
     for (const k in models) poseRig(models[k].rig, dt);
     updateCamera(dt, st.horizSpeed);
@@ -992,7 +1016,7 @@ window.__docao = {
       pos: player.position.toArray(), yaw: player.rotation.y, grounded, vy,
       moveAmt, runAmt, crouchAmt, airAmt, armsAmt, aimAmt, phase, gaitW, finishingStep, skin: activeName, frames,
       cam: { yaw: cam.yaw, pitch: cam.pitch, dist: cam.dist },
-      dance: dance.clip, dancePose: dance.poseOn, danceTime: dance.time, danceAvailable: dance.ready,
+      dance: dance.clip, locoClip: dance.locoClip, activeClip: dance.activeClip, dancePose: dance.poseOn, danceTime: dance.time, danceAvailable: dance.ready, locoAvailable: dance.locoReady,
     };
   },
   dance: (clip) => startDance(clip),
@@ -1000,10 +1024,29 @@ window.__docao = {
   seekDance(t) {  // usado pelos testes: posiciona a dança atual no tempo t (s)
     if (!dance.poseOn) return null;
     for (const k in dance.mixers) { dance.mixers[k].mixer.setTime(t); }
-    dance.fadeIn = 1; dance.time = t;
+    dance.time = t;
     for (const k in models) poseRig(models[k].rig, 0.016);
     player.updateMatrixWorld(true);
     return dance.time;
+  },
+  seekAnim(clipName, t) {  // usado pelos testes: ativa qualquer clipe (idle/walk/run/danças) no tempo exato t (s)
+    if (!dance.mixers[activeName]?.actions[clipName]) return null;
+    dance.clip = DANCES.some((d) => d.clip === clipName) ? clipName : null;
+    dance.poseOn = !!dance.clip;
+    if (!dance.clip) dance.locoClip = clipName;
+    dance.manualBlend = 0;
+    for (const k in dance.mixers) {
+      const { mixer, actions } = dance.mixers[k];
+      for (const n in actions) actions[n].stop();
+      const a = actions[clipName];
+      if (a) { a.enabled = true; a.reset(); a.setEffectiveWeight(1); a.timeScale = 1; a.play(); }
+      mixer.setTime(t);
+    }
+    dance.activeClip = clipName;
+    dance.time = t;
+    for (const k in models) poseRig(models[k].rig, 0.016);
+    player.updateMatrixWorld(true);
+    return { clip: clipName, t };
   },
   footMinY() {  // menor Y (mundo) dos vértices das malhas do modelo ativo (sola do pé)
     const root = models[activeName].root;
